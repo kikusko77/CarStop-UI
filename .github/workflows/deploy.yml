@@ -1,0 +1,84 @@
+name: Deploy Frontend
+
+on:
+  push:
+    branches: [main, hw2]
+  workflow_dispatch:
+
+permissions:
+  id-token: write
+  contents: read
+
+env:
+  RESOURCE_GROUP: Hw2
+  REGISTRY: carstopacr
+  IMAGE_NAME: carstop-frontend
+  APP_NAME: carstop-frontend
+  STORAGE_ACCOUNT: carstopstatic
+  APP_BASE_PATH: /eloryks
+
+jobs:
+  build-and-deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+
+      - run: npm ci
+
+      - name: Azure login (OIDC)
+        uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Resolve runtime URLs
+        id: urls
+        run: |
+          ASSET_PREFIX=$(az storage account show -n $STORAGE_ACCOUNT \
+            --query primaryEndpoints.web -o tsv | sed 's:/$::')
+          API_URL=$(az containerapp show -n carstop-backend -g $RESOURCE_GROUP \
+            --query properties.configuration.ingress.fqdn -o tsv)
+          API_URL="https://${API_URL}/eloryks/api/v1"
+          echo "ASSET_PREFIX=$ASSET_PREFIX" >> $GITHUB_OUTPUT
+          echo "API_URL=$API_URL" >> $GITHUB_OUTPUT
+
+      - name: Build (for static asset upload)
+        env:
+          NEXT_PUBLIC_APP_BASE_PATH: ${{ env.APP_BASE_PATH }}
+          NEXT_PUBLIC_ASSET_PREFIX: ${{ steps.urls.outputs.ASSET_PREFIX }}
+          NEXT_PUBLIC_ELORYKS_BACKEND_API_BASE_URL: ${{ steps.urls.outputs.API_URL }}
+        run: npm run build
+
+      - name: Upload static assets to $web
+        run: |
+          az storage blob upload-batch \
+            -d '$web' -s public/ \
+            --account-name $STORAGE_ACCOUNT \
+            --auth-mode login --overwrite
+          az storage blob upload-batch \
+            -d '$web/_next/static' -s .next/static \
+            --account-name $STORAGE_ACCOUNT \
+            --auth-mode login --overwrite
+
+      - name: Build & push image in ACR
+        run: |
+          az acr build -r ${{ env.REGISTRY }} \
+            -t ${{ env.IMAGE_NAME }}:${{ github.sha }} \
+            -t ${{ env.IMAGE_NAME }}:latest \
+            --build-arg NEXT_PUBLIC_APP_BASE_PATH=${{ env.APP_BASE_PATH }} \
+            --build-arg NEXT_PUBLIC_ASSET_PREFIX=${{ steps.urls.outputs.ASSET_PREFIX }} \
+            --build-arg NEXT_PUBLIC_ELORYKS_BACKEND_API_BASE_URL=${{ steps.urls.outputs.API_URL }} \
+            .
+
+      - name: Update Container App
+        run: |
+          az containerapp update \
+            -n ${{ env.APP_NAME }} \
+            -g ${{ env.RESOURCE_GROUP }} \
+            --image ${{ env.REGISTRY }}.azurecr.io/${{ env.IMAGE_NAME }}:${{ github.sha }}

@@ -1,9 +1,13 @@
 /** @type {import('next').NextConfig} */
 
+const basePath = process.env.NEXT_PUBLIC_APP_BASE_PATH || ''
+const assetPrefix = process.env.NEXT_PUBLIC_ASSET_PREFIX || (basePath + '/')
+
 const nextConfig = {
+    output: 'standalone',
     reactStrictMode: true,
-    basePath: process.env.NEXT_PUBLIC_APP_BASE_PATH,
-    assetPrefix: process.env.NEXT_PUBLIC_APP_BASE_PATH + '/',
+    basePath,
+    assetPrefix,
 
     rewrites(){
         return [
