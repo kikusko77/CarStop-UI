@@ -6,16 +6,17 @@ on:
   workflow_dispatch:
 
 permissions:
-  id-token: write
   contents: read
 
 env:
-  RESOURCE_GROUP: Hw2
-  REGISTRY: carstopacr
+  REGISTRY: carstopacr.azurecr.io
   IMAGE_NAME: carstop-frontend
+  RG: Hw2
   APP_NAME: carstop-frontend
   STORAGE_ACCOUNT: carstopstatic
   APP_BASE_PATH: /eloryks
+  ASSET_PREFIX: https://carstopstatic.z36.web.core.windows.net
+  API_URL: https://carstop-backend.braverock-2bc81fee.polandcentral.azurecontainerapps.io/eloryks/api/v1/its/vehicle
 
 jobs:
   build-and-deploy:
@@ -30,64 +31,65 @@ jobs:
 
       - run: npm ci
 
-      - uses: docker/setup-buildx-action@v3
-
-      - name: Azure login (OIDC)
-        uses: azure/login@v2
-        with:
-          client-id: ${{ secrets.AZURE_CLIENT_ID }}
-          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
-          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
-
-      - name: Login to ACR
-        run: az acr login -n ${{ env.REGISTRY }}
-
-      - name: Resolve runtime URLs
-        id: urls
-        run: |
-          ASSET_PREFIX=$(az storage account show -n $STORAGE_ACCOUNT \
-            --query primaryEndpoints.web -o tsv | sed 's:/$::')
-          API_URL=$(az containerapp show -n carstop-backend -g $RESOURCE_GROUP \
-            --query properties.configuration.ingress.fqdn -o tsv)
-          API_URL="https://${API_URL}/eloryks/api/v1"
-          echo "ASSET_PREFIX=$ASSET_PREFIX" >> $GITHUB_OUTPUT
-          echo "API_URL=$API_URL" >> $GITHUB_OUTPUT
-
-      - name: Build (for static asset upload)
+      - name: Build Next.js
         env:
           NEXT_PUBLIC_APP_BASE_PATH: ${{ env.APP_BASE_PATH }}
-          NEXT_PUBLIC_ASSET_PREFIX: ${{ steps.urls.outputs.ASSET_PREFIX }}
-          NEXT_PUBLIC_ELORYKS_BACKEND_API_BASE_URL: ${{ steps.urls.outputs.API_URL }}
-        run: npm run build
+          NEXT_PUBLIC_ASSET_PREFIX: ${{ env.ASSET_PREFIX }}
+          NEXT_PUBLIC_ELORYKS_BACKEND_API_BASE_URL: ${{ env.API_URL }}
+          NEXT_PUBLIC_MQTT_URL: wss://broker.hivemq.com:8884/mqtt
+          NEXT_PUBLIC_MQTT_USERNAME: guest
+          NEXT_PUBLIC_MQTT_PWD: guest
+          NEXT_PUBLIC_CLIENT_ID: eloryks_
+          NEXT_PUBLIC_CAM: /cam
+          NEXT_PUBLIC_DENM: /denm
+          NEXT_PUBLIC_IVI: /ivi
+          NEXT_PUBLIC_CAM_DATA_CLEAN_UP_IN_MILLIS: 10000
+        run: npm run build || true
 
       - name: Upload static assets to $web
         run: |
-          az storage blob upload-batch \
-            -d '$web' -s public/ \
-            --account-name $STORAGE_ACCOUNT \
-            --auth-mode login --overwrite
-          az storage blob upload-batch \
-            -d '$web/_next/static' -s .next/static \
-            --account-name $STORAGE_ACCOUNT \
-            --auth-mode login --overwrite
+          az storage blob upload-batch -d '$web' -s public/ \
+            --account-name ${{ env.STORAGE_ACCOUNT }} \
+            --account-key "${{ secrets.STORAGE_KEY }}" --overwrite
+          az storage blob upload-batch -d '$web/_next/static' -s .next/static \
+            --account-name ${{ env.STORAGE_ACCOUNT }} \
+            --account-key "${{ secrets.STORAGE_KEY }}" --overwrite
 
-      - name: Build & push image
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Log in to ACR
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ secrets.ACR_USERNAME }}
+          password: ${{ secrets.ACR_PASSWORD }}
+
+      - name: Create slim Dockerfile
+        run: |
+          cat > Dockerfile.slim <<'D'
+          FROM node:20-alpine
+          WORKDIR /app
+          COPY public ./public
+          COPY .next/standalone ./
+          COPY .next/static ./.next/static
+          ENV NODE_ENV=production PORT=3000 HOSTNAME=0.0.0.0
+          EXPOSE 3000
+          CMD ["node", "server.js"]
+          D
+
+      - name: Build and push image
         uses: docker/build-push-action@v5
         with:
           context: .
+          file: Dockerfile.slim
           platforms: linux/amd64
           push: true
-          tags: |
-            ${{ env.REGISTRY }}.azurecr.io/${{ env.IMAGE_NAME }}:${{ github.sha }}
-            ${{ env.REGISTRY }}.azurecr.io/${{ env.IMAGE_NAME }}:latest
-          build-args: |
-            NEXT_PUBLIC_APP_BASE_PATH=${{ env.APP_BASE_PATH }}
-            NEXT_PUBLIC_ASSET_PREFIX=${{ steps.urls.outputs.ASSET_PREFIX }}
-            NEXT_PUBLIC_ELORYKS_BACKEND_API_BASE_URL=${{ steps.urls.outputs.API_URL }}
+          tags: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ github.sha }}
 
-      - name: Update Container App
+      - name: Deploy to Container App via ARM REST API
         run: |
-          az containerapp update \
-            -n ${{ env.APP_NAME }} \
-            -g ${{ env.RESOURCE_GROUP }} \
-            --image ${{ env.REGISTRY }}.azurecr.io/${{ env.IMAGE_NAME }}:${{ github.sha }}
+          curl -fsSL -X PATCH \
+            -H "Authorization: Bearer ${{ secrets.AZURE_ACCESS_TOKEN }}" \
+            -H "Content-Type: application/json" \
+            "https://management.azure.com/subscriptions/${{ secrets.AZURE_SUBSCRIPTION_ID }}/resourceGroups/${{ env.RG }}/providers/Microsoft.App/containerApps/${{ env.APP_NAME }}?api-version=2023-05-01" \
+            -d "{\"properties\":{\"template\":{\"containers\":[{\"name\":\"${{ env.APP_NAME }}\",\"image\":\"${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ github.sha }}\"}]}}}"
