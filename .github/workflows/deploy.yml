@@ -30,12 +30,17 @@ jobs:
 
       - run: npm ci
 
+      - uses: docker/setup-buildx-action@v3
+
       - name: Azure login (OIDC)
         uses: azure/login@v2
         with:
           client-id: ${{ secrets.AZURE_CLIENT_ID }}
           tenant-id: ${{ secrets.AZURE_TENANT_ID }}
           subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Login to ACR
+        run: az acr login -n ${{ env.REGISTRY }}
 
       - name: Resolve runtime URLs
         id: urls
@@ -66,15 +71,19 @@ jobs:
             --account-name $STORAGE_ACCOUNT \
             --auth-mode login --overwrite
 
-      - name: Build & push image in ACR
-        run: |
-          az acr build -r ${{ env.REGISTRY }} \
-            -t ${{ env.IMAGE_NAME }}:${{ github.sha }} \
-            -t ${{ env.IMAGE_NAME }}:latest \
-            --build-arg NEXT_PUBLIC_APP_BASE_PATH=${{ env.APP_BASE_PATH }} \
-            --build-arg NEXT_PUBLIC_ASSET_PREFIX=${{ steps.urls.outputs.ASSET_PREFIX }} \
-            --build-arg NEXT_PUBLIC_ELORYKS_BACKEND_API_BASE_URL=${{ steps.urls.outputs.API_URL }} \
-            .
+      - name: Build & push image
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          platforms: linux/amd64
+          push: true
+          tags: |
+            ${{ env.REGISTRY }}.azurecr.io/${{ env.IMAGE_NAME }}:${{ github.sha }}
+            ${{ env.REGISTRY }}.azurecr.io/${{ env.IMAGE_NAME }}:latest
+          build-args: |
+            NEXT_PUBLIC_APP_BASE_PATH=${{ env.APP_BASE_PATH }}
+            NEXT_PUBLIC_ASSET_PREFIX=${{ steps.urls.outputs.ASSET_PREFIX }}
+            NEXT_PUBLIC_ELORYKS_BACKEND_API_BASE_URL=${{ steps.urls.outputs.API_URL }}
 
       - name: Update Container App
         run: |
